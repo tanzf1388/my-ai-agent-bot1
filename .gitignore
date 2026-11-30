@@ -18,3 +18,4 @@ bot.py.bak*
 *.Modelfile.bak
 evolve/
 selfcheck/
+prompt_templates.json
