@@ -1357,6 +1357,8 @@ async def handle_learning_command(message, content: str, images_b64: list) -> bo
             "`!image 描述`　生成圖片，例如 `!image 夕陽下的台北 101，水彩風格`（`!img` 也可以）\n"
             "`!svg 描述`　由 Claude 用 SVG 繪製（不佔 GPU；本機生圖要排隊或 GPU 暫停時 `!image` 也會自動改用這個）\n"
             "`!hf [schnell|krea|qwen] 描述`　（限擁有者）Claude 寫提示詞、用 Hugging Face 免費 Space 生圖（不佔 GPU，每日額度有限）；schnell 快速（預設）、krea 寫實質感、qwen 適合圖中有文字\n"
+            "`!manga [繁中|簡中|英文]`＋漫畫圖片　用 BallonsTranslator 去字、翻譯並嵌回圖上（偵測在 CPU、翻譯用本機模型）；"
+            "擁有者可用 `!pc 開遊戲翻譯` / `!pc 開漫畫翻譯` 開桌面版\n"
             "`!video 描述`　生成約 3 秒的短影片（約需 15 分鐘）\n"
             "`!anim [長度] 描述`　由 Claude 寫程式動畫並錄成影片，例如 `!anim 30秒 星空`（預設 15 秒，最長 10 分鐘；寫程式約 10 分鐘，不佔 GPU；本機忙碌時 `!video` 也會改用這個）\n\n"
             "**📝 學習檢測指令**\n"
@@ -2113,6 +2115,82 @@ async def handle_generate_command(message, kind: str, prompt: str):
 
 
 # ----------------------------------------------------------------------------
+# 7.4 !manga：BallonsTranslator 無頭模式翻譯漫畫（偵測/OCR/去字在 CPU，翻譯用本機模型）
+# 工具本身不改，用 Bot 專用設定檔，桌面版照常獨立使用
+# ----------------------------------------------------------------------------
+BALLONS_HOME = os.path.expandvars(getenv_user("BALLONS_HOME", r"%USERPROFILE%\Downloads\BallonsTranslator\Ballonstranslator_win_minium"))
+MANGA_CONFIG = os.path.join(BASE_DIR, "manga_config.json")
+MANGA_LANGS = {"繁中": "繁體中文", "簡中": "简体中文", "英文": "English", "日文": "日本語", "韓文": "한국어"}
+manga_lock = asyncio.Lock()
+
+
+def manga_translate(files: list, target: str, local: bool) -> list:
+    """files 是 [(檔名, 內容)]，回傳譯好的 [(檔名, 內容)]。local=False 改用 Google 翻譯（不碰 GPU）。（同步）"""
+    libs = os.path.join(BALLONS_HOME, "ballontrans_pylibs_win")
+    cfg_path = os.path.join(BALLONS_HOME, "config", "config.json")
+    if not os.path.exists(cfg_path):
+        raise RuntimeError(f"找不到 BallonsTranslator 或它還沒啟動過（{BALLONS_HOME}）。請先從桌面「翻譯工具」開一次漫畫翻譯，或設定環境變數 BALLONS_HOME。")
+    with open(cfg_path, encoding="utf-8") as f:
+        cfg = json.load(f)   # 沿用桌面版的偵測/OCR/字型設定，只換翻譯器與語言
+    cfg["module"].update(translator="LLMTranslator" if local else "google", translator_llm_id="ollama", translate_target=target)
+    for p in cfg["module"]["llm_profiles"]:
+        if p["id"] == "ollama":
+            p.update(base_url=OLLAMA_HOST + "/v1/", model=TEXT_MODEL, model_options=[TEXT_MODEL], thinking_level="Disabled")
+    with open(MANGA_CONFIG, "w", encoding="utf-8") as f:
+        json.dump(cfg, f, ensure_ascii=False)
+    job = tempfile.mkdtemp(prefix="manga_")
+    try:
+        for i, (name, data) in enumerate(files):
+            with open(os.path.join(job, f"{i:02d}_{sanitize_filename(name)}"), "wb") as f:
+                f.write(data)
+        env = dict(os.environ, PATH=os.pathsep.join((libs, os.path.join(libs, "Scripts"), os.environ.get("PATH", ""))))
+        # 無頭模式做完會等下一批資料夾，送 exit 讓它結束
+        subprocess.run([os.path.join(libs, "python.exe"), "-m", "ballontranslator", "--headless", "--exec_dirs", job,
+                        "--config", MANGA_CONFIG], input="exit\n", text=True, cwd=BALLONS_HOME, env=env,
+                       capture_output=True, timeout=1800, creationflags=0x08000000)
+        out = os.path.join(job, "result")
+        res = []
+        for n in sorted(os.listdir(out)) if os.path.isdir(out) else []:
+            with open(os.path.join(out, n), "rb") as f:
+                res.append((n[3:], f.read()))
+        if not res:
+            raise RuntimeError("BallonsTranslator 沒有輸出圖片，詳情請看 BallonsTranslator 的 logs 資料夾")
+        return res
+    finally:
+        shutil.rmtree(job, ignore_errors=True)
+
+
+async def handle_manga_command(message, arg: str):
+    target = MANGA_LANGS.get(arg.strip(), "繁體中文")
+    atts = list(message.attachments)
+    if message.reference and message.reference.message_id:   # 也可以回覆別人貼的漫畫圖
+        try:
+            atts += (await message.channel.fetch_message(message.reference.message_id)).attachments
+        except Exception:
+            pass
+    atts = [a for a in atts if is_image_attachment(a) and (a.size or 0) <= MAX_IMAGE_BYTES][:10]
+    if not atts:
+        return await message.reply("用法：`!manga [繁中|簡中|英文|日文|韓文]`＋附上漫畫圖片（最多 10 張，也可以回覆有圖的訊息），"
+                                   "我會用 BallonsTranslator 去字、翻譯並嵌回圖上（預設翻成繁中）")
+    status = await message.reply("📖 前面還有漫畫在翻譯，排隊中…" if manga_lock.locked() else f"📖 正在翻譯 {len(atts)} 張漫畫…")
+    async with manga_lock:
+        local = not guard.paused   # GPU 暫停時改用 Google 翻譯，不碰顯示卡
+        guard.busy += local        # 登記為 Bot 的 GPU 工作，生圖會等它結束
+        t0 = time.monotonic()
+        try:
+            await status.edit(content=f"📖 正在翻譯 {len(atts)} 張漫畫（{'本機模型' if local else 'Google，GPU 暫停中'}）…")
+            files = [(a.filename, await a.read()) for a in atts]
+            res = await asyncio.to_thread(manga_translate, files, target, local)
+            await message.reply(f"✅ 漫畫翻譯完成（{time.monotonic() - t0:.0f} 秒，{target}）",
+                                files=[discord.File(io.BytesIO(d), n) for n, d in res])
+            await status.delete()
+        except Exception as e:
+            await status.edit(content=f"❌ 漫畫翻譯失敗：{str(e)[:500]}")
+        finally:
+            guard.busy -= local
+
+
+# ----------------------------------------------------------------------------
 # 7.5 !team：Claude Code 與本機模型像組員一樣討論、分工、互相審查
 # ----------------------------------------------------------------------------
 
@@ -2634,9 +2712,12 @@ async def handle_teach_command(message, arg: str):
 PC_SITES = {"youtube": "https://www.youtube.com", "google": "https://www.google.com", "gmail": "https://mail.google.com",
             "github": "https://github.com", "facebook": "https://www.facebook.com", "instagram": "https://www.instagram.com",
             "netflix": "https://www.netflix.com", "chatgpt": "https://chatgpt.com", "discord": "https://discord.com/app"}
-PC_APPS = {"chrome": "chrome.exe", "notepad": "notepad.exe", "calc": "calc.exe", "explorer": "explorer.exe", "spotify": "spotify:"}
+PC_APPS = {"chrome": "chrome.exe", "notepad": "notepad.exe", "calc": "calc.exe", "explorer": "explorer.exe", "spotify": "spotify:",
+           "luna": getenv_user("LUNA_EXE", r"C:\LunaTranslator\LunaTranslator_x64\LunaTranslator.exe"),
+           "ballons": os.path.join(BALLONS_HOME, "launch_win.bat")}
 PC_APP_WORDS = {"chrome": r"chrome|瀏覽器", "notepad": r"notepad|記事本", "calc": r"calc|計算機|小算盤",
-                "explorer": r"explorer|檔案總管", "spotify": r"spotify"}
+                "explorer": r"explorer|檔案總管", "spotify": r"spotify",
+                "luna": r"luna|遊戲翻譯", "ballons": r"ballon|漫畫翻譯"}
 PC_KEYS = {"play": (0xB3, r"暫停|播放|繼續|play|pause"), "next": (0xB0, r"下一首|下一個|next"), "prev": (0xB1, r"上一首|prev"),
            "mute": (0xAD, r"靜音|mute"), "volup": (0xAF, r"大聲|調高|音量\s*(加|\+)|volume up"),
            "voldown": (0xAE, r"小聲|調低|音量\s*(減|-)|volume down")}
@@ -2748,7 +2829,7 @@ def pc_run(step: dict):
     if a == "app":
         app = pc_find_app(arg)
         if app:
-            os.startfile(app[1])
+            os.startfile(app[1], cwd=os.path.dirname(app[1]) if os.path.isfile(app[1]) else None)   # 翻譯工具要在自己的資料夾啟動
         return f"🖥️ 已開啟 {app[0]}" if app else f"🔍 找不到叫「{arg}」的程式"
     if a == "key" and arg in PC_KEYS:
         for _ in range(5 if arg.startswith("vol") else 1):   # 音量鍵一次約 2%，按 5 下
@@ -3876,8 +3957,12 @@ async def on_text(message, content: str = None):
     teach_match = re.match(r"^!teach\b\s*(.*)$", clean_input, flags=re.I | re.S)
     pc_match = re.match(r"^!pc\b\s*(.*)$", clean_input, flags=re.I | re.S)
     voice_match = re.match(r"^!voice\b\s*(.*)$", clean_input, flags=re.I | re.S)
+    manga_match = re.match(r"^!manga\b\s*(.*)$", clean_input, flags=re.I | re.S)
     if not (is_mentioned or is_dm or is_learning_cmd or is_gpu_cmd or ask_match or gen_match or team_match or teach_match
-            or pc_match or voice_match):
+            or pc_match or voice_match or manga_match):
+        return
+    if manga_match:
+        await handle_manga_command(message, manga_match.group(1))
         return
     if voice_match:
         await handle_voice_command(message, voice_match.group(1).strip())
