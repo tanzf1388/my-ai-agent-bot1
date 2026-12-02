@@ -2,6 +2,14 @@
 
 每次更新 Bot 都會同步到這個 repo，並在這裡記一筆。較早的功能（PR #2–#11）請看 GitHub 上的 PR 說明。
 
+## 2026-12-02：整合 BallonsTranslator 與 LunaTranslator
+
+### 新功能
+- **`!manga [繁中|簡中|英文|日文|韓文]`＋漫畫圖片**：用 BallonsTranslator 無頭模式偵測對話框、OCR、去字並把譯文嵌回圖上（最多 10 張，也能回覆有圖的訊息），預設翻成繁中。偵測／OCR／去字跑在 CPU，翻譯用本機模型；GPU 守護暫停時自動改用 Google 翻譯，不碰顯示卡。Bot 用自己的 `manga_config.json`，不改動桌面版的設定。
+- **`!pc 開遊戲翻譯` / `!pc 開漫畫翻譯`**：開啟 LunaTranslator／BallonsTranslator 桌面版（路徑可用環境變數 `LUNA_EXE`、`BALLONS_HOME` 改）。
+- **GPU 加速**：BallonsTranslator 改裝 ROCm 版 PyTorch（與 ComfyUI 同版 2.9.1+rocm7.2.1），偵測／OCR／去字改用 RX 9070 XT。`!manga` 在 GPU 空著時用顯示卡＋本機模型，GPU 暫停時改 CPU＋Google。實測 12 頁測試圖：GPU 約 0.6 秒／頁（加啟動約 16 秒）；ROCm 版在 CPU 上約 12 秒／頁，所以只當備援。
+- **桌面「翻譯工具.exe」**（`translator_launcher/launcher.cs`）：一個小視窗、兩個按鈕，分別開遊戲翻譯與漫畫翻譯；找不到程式時會請使用者選一次位置並記住；圖示是原創動漫風角色（`translator.ico`）。
+
 ## 2026-11-30：自我進化週報的程式升級建議
 
 ### 新功能

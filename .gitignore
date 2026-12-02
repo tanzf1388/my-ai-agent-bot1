@@ -19,3 +19,4 @@ bot.py.bak*
 evolve/
 selfcheck/
 prompt_templates.json
+manga_config.json
