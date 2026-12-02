@@ -2,6 +2,13 @@
 
 每次更新 Bot 都會同步到這個 repo，並在這裡記一筆。較早的功能（PR #2–#11）請看 GitHub 上的 PR 說明。
 
+## 2026-12-03：動畫字幕
+
+### 新功能
+- **`anime_sub.py`**：影片 → 本機 Whisper（large-v3-turbo，CPU）聽寫對白 → 本機模型翻成台灣繁中（GPU 守護暫停時改 Google，失敗就保留原文）→ 影片旁的「同名.zh-TW.srt」，可加 `--burn` 另存字幕燒進畫面的 mp4。可單獨執行：`python anime_sub.py 影片 [--burn] [--lang ja]`。
+- **`!sub [燒錄] [en|ko]`＋影片**：Bot 用同一支程式做字幕並回傳 .srt（燒錄後的影片小於 10 MB 才附上），會共用語音功能已載入的 Whisper 模型。
+- **桌面「翻譯工具」新增「動畫字幕」按鈕**：選影片、選要不要燒錄，開一個進度視窗在背景做，完成後自動在檔案總管選取結果。
+
 ## 2026-12-02：整合 BallonsTranslator 與 LunaTranslator
 
 ### 新功能
