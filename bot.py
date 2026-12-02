@@ -2118,7 +2118,7 @@ async def handle_generate_command(message, kind: str, prompt: str):
 # 7.4 !manga：BallonsTranslator 無頭模式翻譯漫畫（GPU 空著就用顯示卡偵測/OCR/去字、本機模型翻譯；GPU 暫停時改 CPU＋Google）
 # 工具本身不改，用 Bot 專用設定檔，桌面版照常獨立使用
 # ----------------------------------------------------------------------------
-BALLONS_HOME = os.path.expandvars(getenv_user("BALLONS_HOME", r"%USERPROFILE%\Downloads\BallonsTranslator\Ballonstranslator_win_minium"))
+BALLONS_HOME = getenv_user("BALLONS_HOME", r"C:\BallonsTranslator\Ballonstranslator_win_minium")
 MANGA_CONFIG = os.path.join(BASE_DIR, "manga_config.json")
 MANGA_LANGS = {"繁中": "繁體中文", "簡中": "简体中文", "英文": "English", "日文": "日本語", "韓文": "한국어"}
 manga_lock = asyncio.Lock()
