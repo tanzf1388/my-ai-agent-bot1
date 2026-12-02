@@ -58,25 +58,128 @@ def google_translate(lines: list, lang: str) -> list:
     return out if len(out) == len(lines) else [google_translate([l], lang)[0] for l in lines]   # 行數對不上就逐句翻
 
 
-def llm_translate(lines: list, model: str) -> list:
-    numbered = "\n".join(f"{i + 1}|{l}" for i, l in enumerate(lines))
-    prompt = ("以下是動畫的對白字幕，每行「編號|原文」。請翻成自然的台灣繁體中文口語，人名音譯一致，"
-              "每行輸出「編號|譯文」，行數與編號不變，不要任何說明：\n" + numbered)
-    r = requests.post(f"{OLLAMA}/api/chat", timeout=600, json={
+def ask_llm(prompt: str, model: str) -> str:
+    r = requests.post(f"{OLLAMA}/api/chat", timeout=900, json={
         "model": model, "stream": False, "think": False, "options": {"temperature": 0.2},
         "messages": [{"role": "user", "content": prompt}]})
     r.raise_for_status()
-    got = dict(re.findall(r"^\s*(\d+)\s*[|｜]\s*(.*)$", r.json()["message"]["content"], re.M))
-    return [got.get(str(i + 1), "").strip() for i in range(len(lines))]
+    return r.json()["message"]["content"]
 
 
-def translate(lines: list, lang: str = "ja", log=print) -> list:
-    model, out = local_model(), []
-    log(f"翻譯中（{'本機 ' + model if model else 'Google'}），共 {len(lines)} 句…")
-    for i in range(0, len(lines), BATCH):
-        part = lines[i:i + BATCH]
+def numbered(rows) -> str:
+    return "\n".join(f"{i + 1}|{'｜'.join(r) if isinstance(r, tuple) else r}" for i, r in enumerate(rows))
+
+
+def parse_numbered(text: str, n: int) -> list:
+    got = dict(re.findall(r"^\s*(\d+)\s*[|｜]\s*(.*)$", text, re.M))
+    return [got.get(str(i + 1), "").strip() for i in range(n)]
+
+
+def gloss_text(gloss: dict) -> str:
+    return ("固定譯名（一定要照用）：" + "、".join(f"{k}={v}" for k, v in gloss.items()) + "\n") if gloss else ""
+
+
+def llm_translate(lines: list, model: str, gloss: dict) -> list:
+    prompt = ("以下是動畫的對白字幕，每行「編號|原文」。請翻成自然的台灣繁體中文口語，人名音譯前後一致。\n" + gloss_text(gloss) +
+              "每行輸出「編號|譯文」，行數與編號不變，不要任何說明：\n" + numbered(lines))
+    return parse_numbered(ask_llm(prompt, model), len(lines))
+
+
+def llm_review(lines: list, tr: list, model: str, gloss: dict):
+    """AI 自己檢查一遍：補漏翻、統一人名、改不通順的句子；順便整理出人名／術語對照。回傳 (修正後譯文, 新術語)。"""
+    prompt = ("你是字幕校對。下面每行是「編號|原文｜目前譯文」。請檢查漏翻、錯譯、人名或稱呼前後不一致、不像台灣口語的地方並直接改好；"
+              "沒問題的照抄。\n" + gloss_text(gloss) +
+              "先輸出每行「編號|最終譯文」，最後另起幾行輸出出現過的人名、地名、專有名詞，格式「術語|原文=譯文」，沒有就不用寫：\n"
+              + numbered(list(zip(lines, tr))))
+    out = ask_llm(prompt, model)
+    fixed = [f or t for f, t in zip(parse_numbered(out, len(lines)), tr)]
+    terms = dict((a.strip(), b.strip()) for a, b in re.findall(r"^\s*[^|｜\d\s][^|｜\n]{0,5}[|｜]\s*([^=\n]+?)\s*=\s*(.+)$", out, re.M) if a.strip())
+    return fixed, terms
+
+
+# ---- 翻譯記憶：翻過的句子直接沿用；使用者改過的譯法優先 ----
+TM_PATH = os.path.join(HERE, "translation_memory.json")
+GLOSS_NAME = "翻譯詞彙表.txt"   # 放在影片資料夾，一行一個「原文=譯文」，使用者可以自己改
+
+
+def norm(s: str) -> str:
+    return re.sub(r"\s+", " ", s).strip()
+
+
+def tm_load() -> dict:
+    try:
+        with open(TM_PATH, encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+def tm_save(tm: dict):
+    with open(TM_PATH + ".tmp", "w", encoding="utf-8") as f:
+        json.dump(tm, f, ensure_ascii=False)
+    os.replace(TM_PATH + ".tmp", TM_PATH)
+
+
+def gloss_load(folder: str) -> dict:
+    try:
+        with open(os.path.join(folder, GLOSS_NAME), encoding="utf-8-sig") as f:
+            return dict(l.strip().split("=", 1) for l in f if "=" in l)
+    except OSError:
+        return {}
+
+
+def gloss_add(folder: str, terms: dict):
+    old = gloss_load(folder)
+    new = {k: v for k, v in terms.items() if k not in old}
+    if new:
+        with open(os.path.join(folder, GLOSS_NAME), "a", encoding="utf-8") as f:
+            f.write("".join(f"{k}={v}\n" for k, v in new.items()))
+
+
+def read_srt_texts(path: str) -> list:
+    with open(path, encoding="utf-8-sig") as f:
+        blocks = [b.split("\n") for b in re.split(r"\n\s*\n", f.read().strip())]
+    return ["\n".join(b[2:]).strip() for b in blocks if len(b) >= 3]
+
+
+def learn_edits(folder: str, tm: dict, log=print) -> int:
+    """資料夾裡做過的字幕，若使用者手動改過某句，就把改過的譯法記下來（之後一律照用）。"""
+    n = 0
+    for side in (os.path.join(folder, f) for f in os.listdir(folder) if f.endswith(".zh-TW.srt.json")):
+        srt = side[:-5]
         try:
-            tr = llm_translate(part, model) if model else google_translate(part, lang)
+            with open(side, encoding="utf-8") as f:
+                rows = json.load(f)
+            cur = read_srt_texts(srt)
+        except (OSError, ValueError):
+            continue
+        if len(cur) != len(rows):
+            continue
+        for row, c in zip(rows, cur):
+            if c and c != row["mt"]:
+                tm[norm(row["src"])] = {"t": c, "user": True}
+                row["mt"] = c
+                n += 1
+        with open(side, "w", encoding="utf-8") as f:
+            json.dump(rows, f, ensure_ascii=False)
+    if n:
+        log(f"📚 從你改過的字幕學到 {n} 句譯法")
+    return n
+
+
+def translate(lines: list, lang: str = "ja", log=print, folder: str = None) -> list:
+    tm, model = tm_load(), local_model()
+    gloss = gloss_load(folder) if folder else {}
+    if folder:
+        learn_edits(folder, tm, log)
+    out = [(tm.get(norm(l)) or {}).get("t", "") for l in lines]
+    todo = [i for i, t in enumerate(out) if not t]
+    log(f"翻譯中（{'本機 ' + model if model else 'Google'}），共 {len(lines)} 句，其中 {len(lines) - len(todo)} 句沿用翻譯記憶…")
+    for k in range(0, len(todo), BATCH):
+        idx = todo[k:k + BATCH]
+        part = [lines[i] for i in idx]
+        try:
+            tr = llm_translate(part, model, gloss) if model else google_translate(part, lang)
             if model and sum(not t for t in tr) > len(part) // 4:   # 本機模型漏太多句：這批改用 Google
                 tr = google_translate(part, lang)
         except Exception as e:
@@ -86,14 +189,35 @@ def translate(lines: list, lang: str = "ja", log=print) -> list:
             except Exception as e:
                 log(f"⚠️ Google 也失敗，這 {len(part)} 句保留原文：{e}")
                 tr = [""] * len(part)
-        out += [t or o for t, o in zip(tr, part)]
-        log(f"翻譯 {min(i + BATCH, len(lines))} / {len(lines)}")
+        for i, t in zip(idx, tr):
+            out[i] = t
+        log(f"翻譯 {min(k + BATCH, len(todo))} / {len(todo)}")
+    if model:   # 第二輪：AI 自己校對整份（含沿用的句子，才能統一前後譯名），使用者改過的句子不動
+        for k in range(0, len(lines), BATCH):
+            try:
+                fixed, terms = llm_review(lines[k:k + BATCH], [t or o for t, o in zip(out[k:k + BATCH], lines[k:k + BATCH])],
+                                          model, gloss)
+            except Exception as e:
+                log(f"⚠️ 校對失敗，保留初稿：{e}")
+                continue
+            for i, f in enumerate(fixed, k):
+                if not (tm.get(norm(lines[i])) or {}).get("user"):
+                    out[i] = f
+            gloss = {**terms, **gloss}   # 已有的譯名優先
+            if folder:
+                gloss_add(folder, terms)
+            log(f"校對 {min(k + BATCH, len(lines))} / {len(lines)}")
     try:
         from opencc import OpenCC
         conv = OpenCC("s2twp").convert   # 模型偶爾吐簡體
         out = [conv(t) for t in out]
     except ImportError:
         pass
+    out = [t or o for t, o in zip(out, lines)]
+    for l, t in zip(lines, out):
+        if t != l and not (tm.get(norm(l)) or {}).get("user"):
+            tm[norm(l)] = {"t": t}
+    tm_save(tm)
     return out
 
 
@@ -107,10 +231,12 @@ def make_subtitles(video: str, lang: str = "ja", burn: bool = False, log=print):
     segs = transcribe(video, lang, log)
     if not segs:
         raise RuntimeError("影片裡沒有聽到對白")
-    texts = translate([s[2] for s in segs], lang, log)
+    texts = translate([s[2] for s in segs], lang, log, os.path.dirname(os.path.abspath(video)))
     srt = os.path.splitext(video)[0] + ".zh-TW.srt"
     with open(srt, "w", encoding="utf-8-sig") as f:
         f.write("\n".join(f"{i}\n{ts(a)} --> {ts(b)}\n{t}\n" for i, ((a, b, _), t) in enumerate(zip(segs, texts), 1)))
+    with open(srt + ".json", "w", encoding="utf-8") as f:   # 記下機器譯文，之後比對就知道使用者改了哪幾句
+        json.dump([{"src": s[2], "mt": t} for s, t in zip(segs, texts)], f, ensure_ascii=False)
     log(f"✅ 字幕完成：{srt}")
     if not burn:
         return srt, None
