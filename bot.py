@@ -1359,6 +1359,8 @@ async def handle_learning_command(message, content: str, images_b64: list) -> bo
             "`!hf [schnell|krea|qwen] 描述`　（限擁有者）Claude 寫提示詞、用 Hugging Face 免費 Space 生圖（不佔 GPU，每日額度有限）；schnell 快速（預設）、krea 寫實質感、qwen 適合圖中有文字\n"
             "`!manga [繁中|簡中|英文]`＋漫畫圖片　用 BallonsTranslator 去字、翻譯並嵌回圖上（GPU 空著就用顯示卡＋本機模型翻譯，GPU 暫停時改 CPU＋Google）；"
             "擁有者可用 `!pc 開遊戲翻譯` / `!pc 開漫畫翻譯` 開桌面版\n"
+            "`!sub [燒錄] [en|ko] [作品名]`＋動畫影片　本機 Whisper 聽寫對白並做成繁中字幕 .srt，加「燒錄」再附字幕燒進畫面的影片；整集請用桌面「翻譯工具」的「動畫字幕」；會從維基百科查作品的官方台灣譯名，同一句翻過會沿用，你改過的 .srt 下次照你的譯法\n"
+            "`!pdf [en|ja|ko]`＋PDF　保留原排版翻成繁中（pdf2zh），回傳只有譯文版和原文對照版\n"
             "`!video 描述`　生成約 3 秒的短影片（約需 15 分鐘）\n"
             "`!anim [長度] 描述`　由 Claude 寫程式動畫並錄成影片，例如 `!anim 30秒 星空`（預設 15 秒，最長 10 分鐘；寫程式約 10 分鐘，不佔 GPU；本機忙碌時 `!video` 也會改用這個）\n\n"
             "**📝 學習檢測指令**\n"
@@ -2118,10 +2120,11 @@ async def handle_generate_command(message, kind: str, prompt: str):
 # 7.4 !manga：BallonsTranslator 無頭模式翻譯漫畫（GPU 空著就用顯示卡偵測/OCR/去字、本機模型翻譯；GPU 暫停時改 CPU＋Google）
 # 工具本身不改，用 Bot 專用設定檔，桌面版照常獨立使用
 # ----------------------------------------------------------------------------
-BALLONS_HOME = os.path.expandvars(getenv_user("BALLONS_HOME", r"%USERPROFILE%\Downloads\BallonsTranslator\Ballonstranslator_win_minium"))
+BALLONS_HOME = getenv_user("BALLONS_HOME", r"C:\BallonsTranslator\Ballonstranslator_win_minium")
 MANGA_CONFIG = os.path.join(BASE_DIR, "manga_config.json")
 MANGA_LANGS = {"繁中": "繁體中文", "簡中": "简体中文", "英文": "English", "日文": "日本語", "韓文": "한국어"}
 manga_lock = asyncio.Lock()
+sub_lock = asyncio.Lock()
 
 
 def manga_translate(files: list, target: str, local: bool) -> list:
@@ -2193,6 +2196,87 @@ async def handle_manga_command(message, arg: str):
             await status.edit(content=f"❌ 漫畫翻譯失敗：{str(e)[:500]}")
         finally:
             guard.busy -= local
+
+
+async def handle_sub_command(message, arg: str):
+    """!sub [燒錄] [en|ko|zh]＋影片：Whisper 聽寫（CPU）→ 繁中字幕 .srt（共用 anime_sub.py，桌面「翻譯工具」也用它）。"""
+    import anime_sub
+    burn, lang = bool(re.search(r"燒|burn", arg)), (re.search(r"\b(ja|en|ko|zh)\b", arg) or [None, "ja"])[1]
+    title = re.sub(r"燒錄|燒|burn|\b(ja|en|ko|zh)\b", " ", arg).strip()   # 其餘文字當作品名，查維基百科官方譯名
+    atts = list(message.attachments)
+    if message.reference and message.reference.message_id:
+        try:
+            atts += (await message.channel.fetch_message(message.reference.message_id)).attachments
+        except Exception:
+            pass
+    att = next((a for a in atts if (a.content_type or "").startswith(("video/", "audio/"))
+                or a.filename.lower().endswith((".mp4", ".mkv", ".webm", ".mov", ".avi", ".mp3", ".m4a", ".wav"))), None)
+    if not att:
+        return await message.reply("用法：`!sub [燒錄] [en|ko]`＋附上動畫影片（或回覆有影片的訊息），我會聽寫日文對白並做成繁中字幕 `.srt`；"
+                                   "加「燒錄」會再傳一份字幕燒進畫面的影片。整集動畫太大傳不上來，請用桌面「翻譯工具」的「動畫字幕」")
+    status = await message.reply("🎬 前面還有影片在做字幕，排隊中…" if sub_lock.locked() else "🎬 正在聽寫對白…")
+    async with sub_lock:
+        job = tempfile.mkdtemp(prefix="sub_")
+        local = not guard.paused   # anime_sub 讀 gpu_state.json：暫停時改用 Google
+        guard.busy += local
+        try:
+            path = os.path.join(job, sanitize_filename(att.filename))
+            await att.save(path)
+            loop = asyncio.get_running_loop()
+            log = lambda t: t.startswith(("翻譯中", "把字幕", "🌐")) and asyncio.run_coroutine_threadsafe(status.edit(content="🎬 " + t), loop)
+            anime_sub._whisper = anime_sub._whisper or _whisper   # 語音功能已載入的模型直接共用，不多佔記憶體
+            srt, vid = await asyncio.to_thread(anime_sub.make_subtitles, path, lang, burn, log, title or os.path.splitext(att.filename)[0])
+            files = [discord.File(srt)] + ([discord.File(vid)] if vid and os.path.getsize(vid) < 10 * 2**20 else [])
+            note = "（燒錄後的影片超過 10 MB，只附字幕檔）" if vid and len(files) == 1 else ""
+            await message.reply(f"✅ 字幕完成{note}：用播放器開影片時把 `.srt` 放在同一個資料夾、同檔名就會顯示", files=files)
+            await status.delete()
+        except Exception as e:
+            await status.edit(content=f"❌ 字幕製作失敗：{str(e)[:500]}")
+        finally:
+            guard.busy -= local
+            shutil.rmtree(job, ignore_errors=True)
+
+
+PDF_PYTHON = getenv_user("PDF_PYTHON", r"C:\PDFTranslator\venv\Scripts\python.exe")   # pdf2zh 裝在自己的 venv
+
+
+async def handle_pdf_command(message, arg: str):
+    """!pdf [en|ja|ko]＋PDF：pdf_translate.py（pdf2zh）保留排版翻成繁中，回傳譯文版與對照版。"""
+    lang = (re.search(r"\b(en|ja|ko|zh|fr|de|es)\b", arg) or [None, "en"])[1]
+    atts = list(message.attachments)
+    if message.reference and message.reference.message_id:
+        try:
+            atts += (await message.channel.fetch_message(message.reference.message_id)).attachments
+        except Exception:
+            pass
+    att = next((a for a in atts if a.filename.lower().endswith(".pdf")), None)
+    if not att:
+        return await message.reply("用法：`!pdf [en|ja|ko]`＋附上 PDF（或回覆有 PDF 的訊息），我會保留原排版翻成繁中，"
+                                   "回傳只有譯文的版本和原文對照版（預設原文是英文）")
+    status = await message.reply("📄 前面還有翻譯在跑，排隊中…" if sub_lock.locked() else "📄 正在翻譯 PDF…")
+    async with sub_lock:   # 跟 !sub 共用排隊，避免同時搶本機模型
+        job = tempfile.mkdtemp(prefix="pdf_")
+        local = not guard.paused   # pdf_translate 讀 gpu_state.json：暫停時改用 Google
+        guard.busy += local
+        t0 = time.monotonic()
+        try:
+            path = os.path.join(job, sanitize_filename(att.filename))
+            await att.save(path)
+            p = await asyncio.to_thread(subprocess.run, [PDF_PYTHON, os.path.join(BASE_DIR, "pdf_translate.py"), path, "--lang", lang],
+                                        capture_output=True, text=True, encoding="utf-8", errors="replace", stdin=subprocess.DEVNULL,
+                                        timeout=3600, creationflags=0x08000000, env=dict(os.environ, PYTHONIOENCODING="utf-8"))
+            base = path[:-4]
+            outs = [f for f in (base + "-mono.pdf", base + "-dual.pdf") if os.path.exists(f) and os.path.getsize(f) < 10 * 2**20]
+            if not outs:
+                raise RuntimeError((p.stderr or p.stdout or "沒有輸出").strip()[-500:])
+            await message.reply(f"✅ PDF 翻譯完成（{time.monotonic() - t0:.0f} 秒）：mono＝只有譯文，dual＝原文對照"
+                                + ("（有一份超過 10 MB 沒附上）" if len(outs) < 2 else ""), files=[discord.File(f) for f in outs])
+            await status.delete()
+        except Exception as e:
+            await status.edit(content=f"❌ PDF 翻譯失敗：{str(e)[:500]}")
+        finally:
+            guard.busy -= local
+            shutil.rmtree(job, ignore_errors=True)
 
 
 # ----------------------------------------------------------------------------
@@ -3962,12 +4046,13 @@ async def on_text(message, content: str = None):
     teach_match = re.match(r"^!teach\b\s*(.*)$", clean_input, flags=re.I | re.S)
     pc_match = re.match(r"^!pc\b\s*(.*)$", clean_input, flags=re.I | re.S)
     voice_match = re.match(r"^!voice\b\s*(.*)$", clean_input, flags=re.I | re.S)
-    manga_match = re.match(r"^!manga\b\s*(.*)$", clean_input, flags=re.I | re.S)
+    manga_match = re.match(r"^!(manga|sub|pdf)\b\s*(.*)$", clean_input, flags=re.I | re.S)
     if not (is_mentioned or is_dm or is_learning_cmd or is_gpu_cmd or ask_match or gen_match or team_match or teach_match
             or pc_match or voice_match or manga_match):
         return
     if manga_match:
-        await handle_manga_command(message, manga_match.group(1))
+        handler = {"sub": handle_sub_command, "pdf": handle_pdf_command}.get(manga_match.group(1).lower(), handle_manga_command)
+        await handler(message, manga_match.group(2))
         return
     if voice_match:
         await handle_voice_command(message, voice_match.group(1).strip())
