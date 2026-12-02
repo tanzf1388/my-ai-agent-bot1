@@ -136,6 +136,56 @@ def gloss_add(folder: str, terms: dict):
             f.write("".join(f"{k}={v}\n" for k, v in new.items()))
 
 
+def wiki_gloss(folder: str, query: str, log=print) -> int:
+    """從維基百科（CC BY-SA，可自由引用）抓作品的台灣譯名：中文條目寫成「芙莉蓮（フリーレン，…）」的人名/地名/術語。
+    每個資料夾只抓一次（詞彙表裡留一行「# 維基百科：條目」當記號）。"""
+    try:
+        with open(os.path.join(folder, GLOSS_NAME), encoding="utf-8-sig") as f:
+            if "# 維基百科" in f.read():
+                return 0
+    except OSError:
+        pass
+    q = re.sub(r"\[.*?\]|\(.*?\)|【.*?】|S\d+E\d+|第?\s*\d+\s*[話话集]|[-_ ]+\d{1,3}(v\d)?\b|\b(1080|720|480)p\b", " ", query)
+    q = re.sub(r"[._\s]+", " ", q).strip(" -")
+    if len(q) < 2:
+        return 0
+    api = lambda host, **p: requests.get(f"https://{host}/w/api.php", params={"format": "json", **p}, timeout=20,
+                                         headers={"User-Agent": "anime-sub-glossary/1.0"}).json()
+    try:
+        hits = [h for h in api("www.wikidata.org", action="wbsearchentities", search=q, language="ja", uselang="ja",
+                               limit=5, type="item").get("search", [])
+                if re.search(r"アニメ|漫画|マンガ|小説|ゲーム|anime|manga|novel|series", h.get("description", ""), re.I)]
+        if not hits:
+            return 0
+        ents = api("www.wikidata.org", action="wbgetentities", ids="|".join(h["id"] for h in hits), props="sitelinks",
+                   sitefilter="zhwiki")["entities"]
+        page = next((ents[h["id"]]["sitelinks"]["zhwiki"]["title"] for h in hits if ents[h["id"]].get("sitelinks", {}).get("zhwiki")), None)
+        if not page:
+            return 0
+        pages, terms = [page], {}
+        for t in pages:   # 主條目＋角色列表
+            r = api("zh.wikipedia.org", action="parse", page=t, prop="text|links", variant="zh-tw", redirects=1)["parse"]
+            if t == page:
+                pages += [l["*"] for l in r["links"] if re.search("角色列表|登場人物|人物列表", l["*"])][:2]
+            text = re.sub(r"<[^>]+>", "", r["text"]["*"]).replace("&#160;", " ")
+            for zh, ja in re.findall(r"([一-鿿·・]{1,12})（(?:日語：)?([぀-ヿー・一-鿿]{2,20})[，,）]", text):
+                # 只出現一次的多半是頁尾導覽框裡的別部作品，不收
+                if zh != ja and re.search(r"[぀-ヿ]", ja) and text.count(zh) >= 3:
+                    terms.setdefault(ja, zh)
+    except Exception as e:
+        log(f"⚠️ 維基百科譯名查詢失敗，略過：{e}")
+        return 0
+    zh_n = {}
+    for zh in terms.values():
+        zh_n[zh] = zh_n.get(zh, 0) + 1
+    terms = {ja: zh for ja, zh in terms.items() if zh_n[zh] == 1}   # 「魔法（ゾルトラーク）」這種通稱對到很多原文的不是譯名
+    gloss_add(folder, terms)
+    with open(os.path.join(folder, GLOSS_NAME), "a", encoding="utf-8") as f:
+        f.write(f"# 維基百科：{page}（CC BY-SA）\n")
+    log(f"🌐 從維基百科「{page}」取得 {len(terms)} 個官方台灣譯名")
+    return len(terms)
+
+
 def read_srt_texts(path: str) -> list:
     with open(path, encoding="utf-8-sig") as f:
         blocks = [b.split("\n") for b in re.split(r"\n\s*\n", f.read().strip())]
@@ -226,12 +276,14 @@ def ts(t: float) -> str:
     return f"{ms // 3600000:02d}:{ms // 60000 % 60:02d}:{ms // 1000 % 60:02d},{ms % 1000:03d}"
 
 
-def make_subtitles(video: str, lang: str = "ja", burn: bool = False, log=print):
-    """回傳 (srt 路徑, 燒字幕的影片路徑或 None)。"""
+def make_subtitles(video: str, lang: str = "ja", burn: bool = False, log=print, title: str = ""):
+    """回傳 (srt 路徑, 燒字幕的影片路徑或 None)。title 是作品名（查維基百科譯名用），沒給就從檔名猜。"""
     segs = transcribe(video, lang, log)
     if not segs:
         raise RuntimeError("影片裡沒有聽到對白")
-    texts = translate([s[2] for s in segs], lang, log, os.path.dirname(os.path.abspath(video)))
+    folder = os.path.dirname(os.path.abspath(video))
+    wiki_gloss(folder, title or os.path.splitext(os.path.basename(video))[0], log)
+    texts = translate([s[2] for s in segs], lang, log, folder)
     srt = os.path.splitext(video)[0] + ".zh-TW.srt"
     with open(srt, "w", encoding="utf-8-sig") as f:
         f.write("\n".join(f"{i}\n{ts(a)} --> {ts(b)}\n{t}\n" for i, ((a, b, _), t) in enumerate(zip(segs, texts), 1)))
@@ -265,9 +317,10 @@ if __name__ == "__main__":
     p.add_argument("video")
     p.add_argument("--burn", action="store_true", help="另存一份燒進字幕的 mp4")
     p.add_argument("--lang", default="ja", help="影片語言，例如 ja、en、ko")
+    p.add_argument("--title", default="", help="作品名，用來查維基百科的官方譯名（預設從檔名猜）")
     a = p.parse_args()
     try:
-        srt, vid = make_subtitles(a.video, a.lang, a.burn)
+        srt, vid = make_subtitles(a.video, a.lang, a.burn, title=a.title)
         if os.name == "nt":
             subprocess.Popen(["explorer", "/select,", vid or srt])
     except Exception as e:

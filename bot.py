@@ -1359,7 +1359,7 @@ async def handle_learning_command(message, content: str, images_b64: list) -> bo
             "`!hf [schnell|krea|qwen] 描述`　（限擁有者）Claude 寫提示詞、用 Hugging Face 免費 Space 生圖（不佔 GPU，每日額度有限）；schnell 快速（預設）、krea 寫實質感、qwen 適合圖中有文字\n"
             "`!manga [繁中|簡中|英文]`＋漫畫圖片　用 BallonsTranslator 去字、翻譯並嵌回圖上（GPU 空著就用顯示卡＋本機模型翻譯，GPU 暫停時改 CPU＋Google）；"
             "擁有者可用 `!pc 開遊戲翻譯` / `!pc 開漫畫翻譯` 開桌面版\n"
-            "`!sub [燒錄] [en|ko]`＋動畫影片　本機 Whisper 聽寫對白並做成繁中字幕 .srt，加「燒錄」再附字幕燒進畫面的影片；整集請用桌面「翻譯工具」的「動畫字幕」；同一句翻過會沿用，你改過的 .srt 下次照你的譯法\n"
+            "`!sub [燒錄] [en|ko] [作品名]`＋動畫影片　本機 Whisper 聽寫對白並做成繁中字幕 .srt，加「燒錄」再附字幕燒進畫面的影片；整集請用桌面「翻譯工具」的「動畫字幕」；會從維基百科查作品的官方台灣譯名，同一句翻過會沿用，你改過的 .srt 下次照你的譯法\n"
             "`!pdf [en|ja|ko]`＋PDF　保留原排版翻成繁中（pdf2zh），回傳只有譯文版和原文對照版\n"
             "`!video 描述`　生成約 3 秒的短影片（約需 15 分鐘）\n"
             "`!anim [長度] 描述`　由 Claude 寫程式動畫並錄成影片，例如 `!anim 30秒 星空`（預設 15 秒，最長 10 分鐘；寫程式約 10 分鐘，不佔 GPU；本機忙碌時 `!video` 也會改用這個）\n\n"
@@ -2202,6 +2202,7 @@ async def handle_sub_command(message, arg: str):
     """!sub [燒錄] [en|ko|zh]＋影片：Whisper 聽寫（CPU）→ 繁中字幕 .srt（共用 anime_sub.py，桌面「翻譯工具」也用它）。"""
     import anime_sub
     burn, lang = bool(re.search(r"燒|burn", arg)), (re.search(r"\b(ja|en|ko|zh)\b", arg) or [None, "ja"])[1]
+    title = re.sub(r"燒錄|燒|burn|\b(ja|en|ko|zh)\b", " ", arg).strip()   # 其餘文字當作品名，查維基百科官方譯名
     atts = list(message.attachments)
     if message.reference and message.reference.message_id:
         try:
@@ -2222,9 +2223,9 @@ async def handle_sub_command(message, arg: str):
             path = os.path.join(job, sanitize_filename(att.filename))
             await att.save(path)
             loop = asyncio.get_running_loop()
-            log = lambda t: t.startswith(("翻譯中", "把字幕")) and asyncio.run_coroutine_threadsafe(status.edit(content="🎬 " + t), loop)
+            log = lambda t: t.startswith(("翻譯中", "把字幕", "🌐")) and asyncio.run_coroutine_threadsafe(status.edit(content="🎬 " + t), loop)
             anime_sub._whisper = anime_sub._whisper or _whisper   # 語音功能已載入的模型直接共用，不多佔記憶體
-            srt, vid = await asyncio.to_thread(anime_sub.make_subtitles, path, lang, burn, log)
+            srt, vid = await asyncio.to_thread(anime_sub.make_subtitles, path, lang, burn, log, title or os.path.splitext(att.filename)[0])
             files = [discord.File(srt)] + ([discord.File(vid)] if vid and os.path.getsize(vid) < 10 * 2**20 else [])
             note = "（燒錄後的影片超過 10 MB，只附字幕檔）" if vid and len(files) == 1 else ""
             await message.reply(f"✅ 字幕完成{note}：用播放器開影片時把 `.srt` 放在同一個資料夾、同檔名就會顯示", files=files)
