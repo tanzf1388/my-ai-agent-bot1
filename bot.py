@@ -1357,7 +1357,7 @@ async def handle_learning_command(message, content: str, images_b64: list) -> bo
             "`!image 描述`　生成圖片，例如 `!image 夕陽下的台北 101，水彩風格`（`!img` 也可以）\n"
             "`!svg 描述`　由 Claude 用 SVG 繪製（不佔 GPU；本機生圖要排隊或 GPU 暫停時 `!image` 也會自動改用這個）\n"
             "`!hf [schnell|krea|qwen] 描述`　（限擁有者）Claude 寫提示詞、用 Hugging Face 免費 Space 生圖（不佔 GPU，每日額度有限）；schnell 快速（預設）、krea 寫實質感、qwen 適合圖中有文字\n"
-            "`!manga [繁中|簡中|英文]`＋漫畫圖片　用 BallonsTranslator 去字、翻譯並嵌回圖上（偵測在 CPU、翻譯用本機模型）；"
+            "`!manga [繁中|簡中|英文]`＋漫畫圖片　用 BallonsTranslator 去字、翻譯並嵌回圖上（GPU 空著就用顯示卡＋本機模型翻譯，GPU 暫停時改 CPU＋Google）；"
             "擁有者可用 `!pc 開遊戲翻譯` / `!pc 開漫畫翻譯` 開桌面版\n"
             "`!video 描述`　生成約 3 秒的短影片（約需 15 分鐘）\n"
             "`!anim [長度] 描述`　由 Claude 寫程式動畫並錄成影片，例如 `!anim 30秒 星空`（預設 15 秒，最長 10 分鐘；寫程式約 10 分鐘，不佔 GPU；本機忙碌時 `!video` 也會改用這個）\n\n"
@@ -2115,7 +2115,7 @@ async def handle_generate_command(message, kind: str, prompt: str):
 
 
 # ----------------------------------------------------------------------------
-# 7.4 !manga：BallonsTranslator 無頭模式翻譯漫畫（偵測/OCR/去字在 CPU，翻譯用本機模型）
+# 7.4 !manga：BallonsTranslator 無頭模式翻譯漫畫（GPU 空著就用顯示卡偵測/OCR/去字、本機模型翻譯；GPU 暫停時改 CPU＋Google）
 # 工具本身不改，用 Bot 專用設定檔，桌面版照常獨立使用
 # ----------------------------------------------------------------------------
 BALLONS_HOME = os.path.expandvars(getenv_user("BALLONS_HOME", r"%USERPROFILE%\Downloads\BallonsTranslator\Ballonstranslator_win_minium"))
@@ -2125,14 +2125,19 @@ manga_lock = asyncio.Lock()
 
 
 def manga_translate(files: list, target: str, local: bool) -> list:
-    """files 是 [(檔名, 內容)]，回傳譯好的 [(檔名, 內容)]。local=False 改用 Google 翻譯（不碰 GPU）。（同步）"""
+    """files 是 [(檔名, 內容)]，回傳譯好的 [(檔名, 內容)]。local=False 改用 CPU＋Google 翻譯（不碰 GPU）。（同步）"""
     libs = os.path.join(BALLONS_HOME, "ballontrans_pylibs_win")
     cfg_path = os.path.join(BALLONS_HOME, "config", "config.json")
     if not os.path.exists(cfg_path):
         raise RuntimeError(f"找不到 BallonsTranslator 或它還沒啟動過（{BALLONS_HOME}）。請先從桌面「翻譯工具」開一次漫畫翻譯，或設定環境變數 BALLONS_HOME。")
     with open(cfg_path, encoding="utf-8") as f:
         cfg = json.load(f)   # 沿用桌面版的偵測/OCR/字型設定，只換翻譯器與語言
-    cfg["module"].update(translator="LLMTranslator" if local else "google", translator_llm_id="ollama", translate_target=target)
+    mod = cfg["module"]
+    mod.update(translator="LLMTranslator" if local else "google", translator_llm_id="ollama", translate_target=target)
+    for kind in ("textdetector", "ocr", "inpainter"):   # GPU 沒被佔用就用顯示卡（ROCm 版 PyTorch），否則 CPU
+        params = mod.get(f"{kind}_params", {}).get(mod.get(kind), {})
+        if "device" in params:
+            params["device"] = "cuda" if local else "cpu"
     for p in cfg["module"]["llm_profiles"]:
         if p["id"] == "ollama":
             p.update(base_url=OLLAMA_HOST + "/v1/", model=TEXT_MODEL, model_options=[TEXT_MODEL], thinking_level="Disabled")
@@ -2146,7 +2151,7 @@ def manga_translate(files: list, target: str, local: bool) -> list:
         env = dict(os.environ, PATH=os.pathsep.join((libs, os.path.join(libs, "Scripts"), os.environ.get("PATH", ""))))
         # 無頭模式做完會等下一批資料夾，送 exit 讓它結束
         subprocess.run([os.path.join(libs, "python.exe"), "-m", "ballontranslator", "--headless", "--exec_dirs", job,
-                        "--config", MANGA_CONFIG], input="exit\n", text=True, cwd=BALLONS_HOME, env=env,
+                        "--config", MANGA_CONFIG], input="exit\n", text=True, encoding="utf-8", errors="replace", cwd=BALLONS_HOME, env=env,
                        capture_output=True, timeout=1800, creationflags=0x08000000)
         out = os.path.join(job, "result")
         res = []
@@ -2178,7 +2183,7 @@ async def handle_manga_command(message, arg: str):
         guard.busy += local        # 登記為 Bot 的 GPU 工作，生圖會等它結束
         t0 = time.monotonic()
         try:
-            await status.edit(content=f"📖 正在翻譯 {len(atts)} 張漫畫（{'本機模型' if local else 'Google，GPU 暫停中'}）…")
+            await status.edit(content=f"📖 正在翻譯 {len(atts)} 張漫畫（{'顯示卡＋本機模型' if local else 'CPU＋Google，GPU 暫停中'}）…")
             files = [(a.filename, await a.read()) for a in atts]
             res = await asyncio.to_thread(manga_translate, files, target, local)
             await message.reply(f"✅ 漫畫翻譯完成（{time.monotonic() - t0:.0f} 秒，{target}）",

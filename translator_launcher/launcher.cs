@@ -1,5 +1,5 @@
 // 翻譯工具啟動器：一個 exe 開 LunaTranslator（遊戲翻譯）或 BallonsTranslator（漫畫翻譯）。
-// 編譯：C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe /codepage:65001 /target:winexe /out:翻譯工具.exe launcher.cs
+// 編譯：C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe /codepage:65001 /win32icon:translator.ico /target:winexe /out:翻譯工具.exe launcher.cs
 using System;
 using System.Diagnostics;
 using System.Drawing;
@@ -15,6 +15,7 @@ class Launcher : Form
     Launcher()
     {
         Text = "翻譯工具";
+        Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath);
         ClientSize = new Size(360, 190);
         FormBorderStyle = FormBorderStyle.FixedSingle;
         MaximizeBox = false;
